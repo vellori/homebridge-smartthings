@@ -1,4 +1,4 @@
-import { PlatformAccessory, Logger, Service, WithUUID } from 'homebridge';
+import { PlatformAccessory, Logger, Service, WithUUID, Perms } from 'homebridge';
 import { ShortEvent } from '../webhook/subscriptionHandler';
 import { MultiServiceAccessory } from '../multiServiceAccessory';
 //import { BasePlatformAccessory } from '../basePlatformAccessory';
@@ -85,5 +85,30 @@ export class BaseService {
 
   public processEvent(event: ShortEvent) {
     this.log.debug(`${this.name} Received event with value ${event.value} - not implemented yet`);
+  }
+
+  public async publishState(): Promise<void> {
+    await Promise.all(this.service.characteristics.map(async characteristic => {
+      if (!characteristic.props.perms.includes(Perms.PAIRED_READ) ||
+        characteristic.UUID === this.platform.Characteristic.ProgrammableSwitchEvent.UUID) {
+        return;
+      }
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const value = await Promise.race([
+          characteristic.handleGetRequest(),
+          new Promise<undefined>(resolve => {
+            timer = setTimeout(() => resolve(undefined), 2000);
+          }),
+        ]);
+        if (value !== null && value !== undefined) {
+          characteristic.updateValue(value);
+        }
+      } catch {
+        this.log.debug('Could not publish a cached SmartThings characteristic');
+      } finally {
+        clearTimeout(timer);
+      }
+    }));
   }
 }

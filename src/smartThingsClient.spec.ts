@@ -2,12 +2,17 @@ import assert = require('node:assert/strict');
 import test = require('node:test');
 import axios = require('axios');
 import { Logger } from 'homebridge';
+import { promises as fs } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { OAuthTokenManager, saveCredentials } from './oauth';
 import {
   isTransientNetworkError,
   rateLimitResetMilliseconds,
   retryAfterMilliseconds,
   SmartThingsBackoffError,
   SmartThingsRequestCoordinator,
+  createSmartThingsClient,
 } from './smartThingsClient';
 
 test('retryAfterMilliseconds parses seconds and HTTP dates', () => {
@@ -15,6 +20,39 @@ test('retryAfterMilliseconds parses seconds and HTTP dates', () => {
   assert.equal(retryAfterMilliseconds(2), 2000);
   assert.equal(retryAfterMilliseconds('Thu, 01 Jan 1970 00:00:15 GMT', 10000), 5000);
   assert.equal(retryAfterMilliseconds('invalid'), undefined);
+});
+
+test('OAuth does not retry a physical command and renews rejected credentials before the next request', async t => {
+  const directory = await fs.mkdtemp(join(tmpdir(), 'smerdthings-http-test-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'private.json');
+  await saveCredentials(path, { clientId: 'example', clientSecret: 'example', accessToken: 'example-old',
+    refreshToken: 'example-refresh', expiresAt: Date.now() + 86400000 });
+  let renewals = 0;
+  const oauth = new OAuthTokenManager(path, async credentials => {
+    renewals++;
+    return { ...credentials, accessToken: 'example-new', refreshToken: 'example-new-refresh', expiresAt: Date.now() + 86400000 };
+  });
+  t.after(() => oauth.stop());
+  const client = createSmartThingsClient({ platform: 'HomeBridgeSmartThings', OAuthCredentialsFile: path },
+    { warn: () => undefined } as unknown as Logger, oauth);
+  let requests = 0;
+  client.defaults.adapter = async config => {
+    requests++;
+    if (requests === 1) {
+      throw new axios.AxiosError('Unauthorized', 'ERR_BAD_RESPONSE', config, undefined,
+        { data: {}, status: 401, statusText: 'Unauthorized', headers: {}, config });
+    }
+    assert.equal(config.headers.Authorization, 'Bearer example-new');
+    return { data: {}, status: 200, statusText: 'OK', headers: {}, config };
+  };
+  await assert.rejects(client.post('devices/example/commands', { commands: [] }), /Unauthorized/);
+  assert.equal(requests, 1);
+  await client.get('devices/example/status');
+  assert.equal(requests, 2);
+  assert.equal(renewals, 1);
+  await assert.rejects(client.get('https://example.com/'), /official SmartThings/);
+  assert.equal(requests, 2);
 });
 
 test('rateLimitResetMilliseconds parses SmartThings reset headers', () => {
@@ -50,7 +88,7 @@ test('coordinator bounds concurrency and queue waiting time', async () => {
   const first = client.get('/first');
   await new Promise(resolve => setTimeout(resolve, 5));
   const second = client.get('/second');
-  await assert.rejects(second, /Timed out waiting/);
+  await assert.rejects(second, /Timed out waiting|request queue is full/);
   assert.equal(dispatched, 1);
 
   releaseFirst?.();

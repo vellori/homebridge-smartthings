@@ -1,5 +1,7 @@
 import { Logger, PlatformConfig } from 'homebridge';
 import axios = require('axios');
+import { OAuthTokenManager, validateSmartThingsURL } from './oauth';
+import { RequestBudget } from './requestBudget';
 
 const DEFAULT_TIMEOUT_MS = 10000;
 const DEFAULT_MAX_CONCURRENT_REQUESTS = 3;
@@ -97,6 +99,9 @@ export class SmartThingsRequestCoordinator {
     }
 
     const dispatchAt = Math.max(Date.now(), this.nextRequestAt);
+    if (dispatchAt - Date.now() > this.maxQueueWaitMs) {
+      throw new SmartThingsBackoffError('SmartThings request queue is full');
+    }
     this.nextRequestAt = dispatchAt + MINIMUM_REQUEST_INTERVAL_MS;
     if (dispatchAt > Date.now()) {
       await new Promise(resolve => setTimeout(resolve, dispatchAt - Date.now()));
@@ -192,20 +197,41 @@ export class SmartThingsRequestCoordinator {
   }
 }
 
-export function createSmartThingsClient(config: PlatformConfig, log: Logger): axios.AxiosInstance {
+export function createSmartThingsClient(config: PlatformConfig, log: Logger, oauth?: OAuthTokenManager): axios.AxiosInstance {
   const timeoutSeconds = positiveNumber(config.NetworkTimeoutSeconds, DEFAULT_TIMEOUT_MS / 1000);
   const maxConcurrentRequests = Math.floor(positiveNumber(config.MaxConcurrentRequests, DEFAULT_MAX_CONCURRENT_REQUESTS));
   const coordinator = new SmartThingsRequestCoordinator(maxConcurrentRequests, timeoutSeconds * 1000, log);
 
-  return coordinator.attach(axios.default.create({
-    baseURL: config.BaseURL,
+  const client = coordinator.attach(axios.default.create({
+    baseURL: config.BaseURL || 'https://api.smartthings.com/v1/',
     headers: {
       'Authorization': 'Bearer ' + config.AccessToken,
       'Accept': 'application/json',
       'Content-Type': 'application/json;charset=utf-8',
+      'User-Agent': 'homebridge-smerdthings/2.1.3 (Homebridge SmartThings integration)',
     },
     timeout: timeoutSeconds * 1000,
+    maxRedirects: oauth ? 0 : 5,
   }));
+
+  if (oauth) {
+    const budget = new RequestBudget(config.OAuthCredentialsFile + '.usage.json');
+    // Axios runs request interceptors in reverse registration order. Authenticate before reserving a request slot.
+    client.interceptors.request.use(async request => {
+      validateSmartThingsURL(new URL(request.url || '', request.baseURL).href, request.responseType === 'stream');
+      request.headers.Authorization = 'Bearer ' + await oauth.accessToken();
+      await budget.reserve(/\/devices\/[^/]+\/status$/.test(new URL(request.url || '', request.baseURL).pathname));
+      return request;
+    });
+    client.interceptors.response.use(undefined, error => {
+      if (error.response?.status === 401 && typeof error.config?.headers?.Authorization === 'string') {
+        oauth.reject(error.config.headers.Authorization.slice(7));
+      }
+      // Do not replay any request, especially physical commands. The next request can use renewed credentials.
+      return Promise.reject(error);
+    });
+  }
+  return client;
 }
 
 function positiveNumber(value: unknown, fallback: number): number {

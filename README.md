@@ -16,6 +16,66 @@ This is a smartthings plugin for Homebridge.  This requires no access to the leg
 require a lot of work to install.  It will discover devices automatically as well as unregister devices that are removed
 from your smarttthings network.  This is currently under development.
 
+## Version 2.1.3: OAuth and direct pushed updates
+
+Adds an explicit OAuth mode for the paid SmartThings API Developer plan. Existing PAT configurations remain valid.
+The package name, platform identifier, accessory UUIDs and ignore rules are preserved. OAuth discovery retains cached
+accessories that are outside the account grant instead of deleting them from Apple Home.
+
+* Renews access automatically and atomically saves both rotating tokens in an owner-only file.
+  Proactive renewal keeps a fixed deadline at 75 percent of the remaining token lifetime when loaded or renewed.
+  Routine API reads do not postpone it, and a failed renewal is retried after a five-minute pause.
+* Receives device events over an outbound HTTPS SSE connection using location filters. Device filtering still applies before
+  events reach HomeKit. No public webhook or relay subscription is needed. Location filters avoid a SmartThings server error
+  observed with device-ID filters during live validation.
+  Stream activation accepts only SmartThings' main API host or its regional SSE host returned by the subscription API.
+* Disables frequent polling in OAuth mode. Reads use the event-updated cache, with staggered reconciliation every 30 minutes,
+  after reconnects, and once after a command. Commands are never automatically replayed.
+* Rejects stale attribute events and duplicate event IDs. A snapshot cannot overwrite a pushed update received while it was
+  being fetched. Reconciliation does not replay button presses.
+* Bounds reconnects, request queues and stream inactivity. After two minutes without the event connection, HomeKit reads
+  fail rather than present cached state as current. Reconnection triggers state reconciliation.
+* Maintains a private, persistent rolling 31-day request count. Status reads stop at 81,000 calls and other calls at 90,000,
+  leaving room below the advertised 100,000-call plan. Other apps on the account also consume the account quota and must be
+  monitored separately in the SmartThings Developer Console. Do not delete the usage file to reset the counter.
+* Corrects the lock, garage-door and window-shade polling configuration fields in legacy mode.
+
+### Connect an OAuth account
+
+1. Activate the appropriate plan in the [SmartThings Developer Console](https://developer.smartthings.com/console/).
+   Register an API Access App for your own household with `r:devices:*`, `x:devices:*`, `r:locations:*` and `sse` permissions.
+   Register an HTTPS redirect on your own private Tailscale host, ending in `/oauth/callback`.
+   The current Console rejects new HTTP localhost redirects. Older registrations may still accept
+   `http://localhost:8766/oauth/callback`.
+2. On a trusted desktop, create a private directory outside this repository and an owner-only JSON file containing the
+   app's `clientId` and `clientSecret`. Never paste tokens into chat, put them in command arguments, or commit this file.
+3. Forward an unused loopback port on the Tailscale host to the desktop's `127.0.0.1:8766` over SSH, and temporarily proxy
+   a free Tailnet-only HTTPS port to that forwarded loopback port using Tailscale Serve. Preserve all existing Serve routes.
+   Build the plugin and run `node dist/oauthSetup.js /absolute/path/to/private-credentials.json https://your-node.example.ts.net:9449/oauth/callback`.
+   The HTTPS URL must exactly match the registered redirect. The helper opens Samsung
+   sign-in and accepts the callback on loopback only. Grant access to every device that should remain available in Apple Home.
+   The helper saves the access token, refresh token, installed app ID and expiry in the same private file.
+   Remove the temporary Serve port and SSH forwarding immediately after linking. Do not use a public code-relay service.
+4. Stop the old child bridge before installing the new package and transferring the credential file to the Homebridge host
+   over an encrypted connection. Set the file owner to the Homebridge service user and its permissions to `0600`.
+   Each installation must use its own credential file. Do not run the desktop helper or another app against the same rotating
+   tokens while Homebridge is running.
+5. Add `OAuthCredentialsFile` to the existing `HomeBridgeSmartThings` platform configuration. Use its absolute path on the
+   Homebridge host. Preserve `_bridge`, device-ignore fields and cached accessories. Remove the legacy `AccessToken` and
+   `WebhookToken` from this platform after keeping a private rollback copy.
+6. Restart the child bridge and verify the discovery count, the `SmartThings pushed updates connected` message, a real device
+   event, and a state read. Monitor the API usage dashboard. SSE filters support up to 100 selected locations.
+
+The credential file contains secrets in plain JSON protected by filesystem ownership and permissions. Use encrypted storage
+where available and protect backups equally. A failed or ambiguous refresh may require signing in again. The plugin does
+not fall back to PAT access if OAuth fails. To roll back, stop the child bridge and restore the previous package and private
+platform configuration without removing its cached accessories.
+
+Official references: [OAuth](https://developer.smartthings.com/docs/service-integrations/oauth),
+[token rotation](https://developer.smartthings.com/docs/service-integrations/token-management),
+[SSE](https://developer.smartthings.com/docs/service-integrations/sse-subscriptions),
+and [plans](https://developer.smartthings.com/smartthingsapi).
+
 ## Fixed in version 2.0.2
 
 * Fixed a feedback loop where the request coordinator treated its own intentional pause errors as new network failures, repeatedly extending a 60-second backoff until Homebridge restarted.

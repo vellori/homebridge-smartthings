@@ -39,7 +39,7 @@ export class DoorService extends BaseService {
 
     let PollDoorsSeconds = 10; // default to 10 seconds
     if (this.platform.config.PollDoorsSeconds !== undefined) {
-      PollDoorsSeconds = this.platform.config.PollSensorsSeconds;
+      PollDoorsSeconds = this.platform.config.PollDoorsSeconds;
     }
 
     if (PollDoorsSeconds > 0) {

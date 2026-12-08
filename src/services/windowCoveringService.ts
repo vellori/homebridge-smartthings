@@ -35,7 +35,7 @@ export class WindowCoveringService extends BaseService {
 
     let pollWindowShadesSeconds = 10; // default to 10 seconds
     if (this.platform.config.PollWindowShadesSeconds !== undefined) {
-      pollWindowShadesSeconds = this.platform.config.PollSwitchesAndLightsSeconds;
+      pollWindowShadesSeconds = this.platform.config.PollWindowShadesSeconds;
     }
 
     if (pollWindowShadesSeconds > 0) {

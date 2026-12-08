@@ -20,8 +20,10 @@
       "AccessToken": {
         "title": "Access Token",
         "type": "string",
-        "required": true,
-        "default": ""
+        "required": false,
+        "default": "",
+        "description": "Legacy personal access token. Leave blank when using OAuthCredentialsFile.",
+        "format": "password"
       },
       "WebhookToken": {
         "title": "Webhook Token",
@@ -47,7 +49,6 @@
         "maximum": 10,
         "default": 3
       },
-
       "GarageDoorMaxPoll": {
         "title": "Garage Door Max Poll",
         "type": "integer",
@@ -177,6 +178,12 @@
         "type": "boolean",
         "required": false,
         "default": false
+      },
+      "OAuthCredentialsFile": {
+        "title": "Private OAuth credentials file",
+        "description": "Absolute path to the owner-only credential file created by the OAuth setup helper. Enables token renewal and direct pushed updates. See the README before switching.",
+        "type": "string",
+        "required": false
       }
     }
   },

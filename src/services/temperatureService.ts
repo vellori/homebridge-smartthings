@@ -34,6 +34,6 @@ export class TemperatureService extends SensorService {
     this.log.debug(`Event updating temperature measurement for ${this.name} to ${event.value}`);
     this.service.updateCharacteristic(
       this.platform.Characteristic.CurrentTemperature,
-      this.unit === 'F' ? (event.value as number - 32) * (5/9) : event.value as number);
+      (event.unit || this.unit) === 'F' ? (event.value as number - 32) * (5/9) : event.value as number);
   }
 }

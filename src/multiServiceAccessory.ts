@@ -166,9 +166,21 @@ export class MultiServiceAccessory {
   protected statusQueryInProgress = false;
   protected healthCheckInProgress = false;
   protected lastStatusResult = true;
+  private eventRevision = 0;
+  private readonly attributeRevisions = new Map<string, number>();
+  private readonly eventTimes = new Map<string, number>();
+  private readonly eventIds = new Set<string>();
+  private readonly pollingTimers: NodeJS.Timeout[] = [];
+  private healthTime = 0;
+  private publishingCache = 0;
+  private stopped = false;
 
   get id() {
     return this.accessory.UUID;
+  }
+
+  get locationId(): string {
+    return this.accessory.context.device.locationId;
   }
 
   constructor(
@@ -288,8 +300,14 @@ export class MultiServiceAccessory {
   //
   async refreshStatus(): Promise<boolean> {
     this.log.debug(`Refreshing status for ${this.name} - current timestamp is ${this.deviceStatusTimestamp}`);
-    if (Date.now() - this.deviceStatusTimestamp <= STATUS_CACHE_MS) {
+    if (this.platform.usesPushedUpdates && this.publishingCache > 0) {
       return true;
+    }
+    if (this.platform.usesPushedUpdates && !this.platform.eventStateUsable) {
+      return false;
+    }
+    if (Date.now() - this.deviceStatusTimestamp <= (this.platform.statusCacheMilliseconds || STATUS_CACHE_MS)) {
+      return this.lastStatusResult;
     }
 
     if (!this.statusQueryInProgress) {
@@ -312,12 +330,37 @@ export class MultiServiceAccessory {
       }
 
       this.log.debug(`Calling SmartThings to get an update for ${this.name}`);
+      const revision = this.eventRevision;
       const res = await this.axInstance.get(this.statusURL);
       const componentsStatus = res.data.components;
       let receivedStatus = false;
       this.components.forEach(component => {
         if (componentsStatus?.[component.componentId] !== undefined) {
-          component.status = componentsStatus[component.componentId];
+          const snapshot = componentsStatus[component.componentId];
+          if (this.platform.usesPushedUpdates) {
+            for (const capability of Object.keys(snapshot)) {
+              if (!component.capabilities.includes(capability)) {
+                continue;
+              }
+              const status = component.status[capability] as Record<string, unknown> || {};
+              for (const attribute of Object.keys(snapshot[capability])) {
+                if (['__proto__', 'constructor', 'prototype'].includes(attribute)) {
+                  continue;
+                }
+                const key = `${component.componentId}/${capability}/${attribute}`;
+                if ((this.attributeRevisions.get(key) || 0) <= revision) {
+                  status[attribute] = snapshot[capability][attribute];
+                  const time = Date.parse(snapshot[capability][attribute]?.timestamp);
+                  if (Number.isFinite(time)) {
+                    this.eventTimes.set(key, Math.max(time, this.eventTimes.get(key) || 0));
+                  }
+                }
+              }
+              component.status[capability] = status;
+            }
+          } else {
+            component.status = snapshot;
+          }
           receivedStatus = true;
           this.log.debug(`Updated status for ${this.name}-${component.componentId}: ${JSON.stringify(component.status)}`);
         } else {
@@ -361,6 +404,41 @@ export class MultiServiceAccessory {
     this.deviceStatusTimestamp = 0;
   }
 
+  public async reconcileStatus(): Promise<void> {
+    if (!this.stopped && !this.statusQueryInProgress) {
+      this.statusQueryInProgress = true;
+      await this.performStatusRefresh();
+      if (this.lastStatusResult) {
+        await this.publishCachedState();
+      }
+    }
+  }
+
+  public updateHealth(state: string, time = Date.now()): void {
+    if (!['ONLINE', 'OFFLINE'].includes(state) || time < this.healthTime) {
+      return;
+    }
+    this.healthTime = time;
+    this.online = state === 'ONLINE';
+    if (this.online) {
+      this.failureCount = 0;
+    }
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    this.pollingTimers.forEach(timer => clearInterval(timer));
+  }
+
+  private async publishCachedState(): Promise<void> {
+    this.publishingCache++;
+    try {
+      await Promise.all(this.services.map(service => service.publishState()));
+    } finally {
+      this.publishingCache--;
+    }
+  }
+
 
   // public startPollingState(pollSeconds: number, getValue: () => Promise<CharacteristicValue>, service: Service,
   //   chracteristic: WithUUID<new () => Characteristic>, targetStateCharacteristic?: WithUUID<new () => Characteristic>,
@@ -372,12 +450,16 @@ export class MultiServiceAccessory {
     chracteristic: WithUUID<new () => Characteristic>, targetStateCharacteristic?: WithUUID<new () => Characteristic>,
     getTargetState?: () => Promise<CharacteristicValue>): NodeJS.Timeout | void {
 
+    if (this.platform.usesPushedUpdates) {
+      return;
+    }
+
     if (this.platform.config.WebhookToken && this.platform.config.WebhookToken !== '') {
       return;  // Don't poll if we have a webhook token
     }
 
     if (pollSeconds > 0) {
-      return setInterval(() => {
+      const timer = setInterval(() => {
         // If we are in the middle of a commmand call, or it hasn't been at least 10 seconds, we don't want to poll.
         if (this.commandInProgress || Date.now() - this.lastCommandCompleted < 20 * 1000) {
           // Skip polling until command is complete
@@ -424,6 +506,8 @@ export class MultiServiceAccessory {
           }
         }
       }, pollSeconds * 1000 + Math.floor(Math.random() * pollSeconds * 1000));
+      this.pollingTimers.push(timer);
+      return timer;
     }
   }
 
@@ -451,6 +535,12 @@ export class MultiServiceAccessory {
     } finally {
       this.commandInProgress = false;
       this.lastCommandCompleted = Date.now();
+      if (this.platform.usesPushedUpdates) {
+        // One read checks a command's actual result if the expected pushed update was lost. Never replay the command.
+        setTimeout(() => {
+          void this.reconcileStatus();
+        }, 2000).unref();
+      }
     }
   }
 
@@ -479,11 +569,48 @@ export class MultiServiceAccessory {
   public processEvent(event: ShortEvent): void {
     this.log.debug(`Received events for ${this.name}`);
 
+    const component = this.components.find(item => item.componentId === event.componentId);
+    if (!component || !component.capabilities.includes(event.capability) || !event.attribute ||
+      ['__proto__', 'constructor', 'prototype'].includes(event.attribute)) {
+      return;
+    }
+    const key = `${event.componentId}/${event.capability}/${event.attribute}`;
+    if ((event.eventId && this.eventIds.has(event.eventId)) ||
+      (Number.isFinite(event.eventTime) && event.eventTime! < (this.eventTimes.get(key) || 0))) {
+      return;
+    }
+    if (event.eventId) {
+      this.eventIds.add(event.eventId);
+      if (this.eventIds.size > 2000) {
+        this.eventIds.delete(this.eventIds.values().next().value!);
+      }
+    }
+    if (Number.isFinite(event.eventTime)) {
+      this.eventTimes.set(key, event.eventTime!);
+    }
+    this.attributeRevisions.set(key, ++this.eventRevision);
+    const status = component.status[event.capability] as Record<string, unknown> || {};
+    const previous = status[event.attribute] as Record<string, unknown> || {};
+    status[event.attribute] = { ...previous, value: event.value, ...(event.unit ? { unit: event.unit } : {}) };
+    component.status[event.capability] = status;
+
+    if (this.platform.usesPushedUpdates && event.capability !== 'button') {
+      // Use the same translators as HomeKit reads, including unit conversion and combined thermostat services.
+      if (this.deviceStatusTimestamp > 0) {
+        void this.publishCachedState();
+      }
+      return;
+    }
+
     const service = this.services.find(s => s.componentId === event.componentId && s.capabilities.find(c => c === event.capability));
 
     if (service) {
       this.log.debug(`Event for ${this.name}:${event.componentId} - ${event.value}`);
-      service.processEvent(event);
+      try {
+        service.processEvent(event);
+      } catch {
+        this.log.debug('Could not publish a SmartThings event. The next reconciliation will refresh its state');
+      }
     }
 
   }

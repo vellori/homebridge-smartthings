@@ -12,6 +12,9 @@ export interface ShortEvent {
   componentId: string;
   capability: string;
   attribute: string;
+  unit?: string;
+  eventTime?: number;
+  eventId?: string;
 }
 
 export interface RequestBody {

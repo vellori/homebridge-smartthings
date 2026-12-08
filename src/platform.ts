@@ -8,6 +8,8 @@ import { SubscriptionHandler } from './webhook/subscriptionHandler';
 import { findMatchingDeviceIgnoreRule } from './deviceFilter';
 import { createSmartThingsClient, isTransientNetworkError } from './smartThingsClient';
 import { wait } from './keyValues';
+import { OAuthTokenManager } from './oauth';
+import { SmartThingsEvent, SmartThingsEventStream } from './sse';
 
 /**
  * HomebridgePlatform
@@ -28,13 +30,45 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
 
   private accessoryObjects: MultiServiceAccessory[] = [];
   private subscriptionHandler: SubscriptionHandler | undefined = undefined;
+  private readonly oauth?: OAuthTokenManager;
+  private eventStream?: SmartThingsEventStream;
+  private eventConnectedAt = 0;
+  private eventDisconnectedAt = Date.now();
+  private reconcileTimer?: NodeJS.Timeout;
+  private reconcilePending = false;
+  private lastReconnectReconcile = 0;
+  private stopping = false;
+
+  get usesPushedUpdates(): boolean {
+    return !!this.oauth;
+  }
+
+  get statusCacheMilliseconds(): number {
+    return this.oauth ? 30 * 60 * 1000 : 10000;
+  }
+
+  get eventStateUsable(): boolean {
+    return !this.oauth || this.eventConnectedAt > 0 || Date.now() - this.eventDisconnectedAt < 120000;
+  }
 
   constructor(
     public readonly log: Logger,
     public readonly config: PlatformConfig,
     public readonly api: API,
   ) {
-    this.smartThingsClient = createSmartThingsClient(this.config, this.log);
+    if (config.OAuthCredentialsFile && config.WebhookToken) {
+      throw new Error('Choose OAuth pushed updates or the legacy webhook service, not both');
+    }
+    this.oauth = config.OAuthCredentialsFile ? new OAuthTokenManager(config.OAuthCredentialsFile) : undefined;
+    this.smartThingsClient = createSmartThingsClient(this.config, this.log, this.oauth);
+    this.api.on('shutdown', async () => {
+      this.stopping = true;
+      clearInterval(this.reconcileTimer);
+      this.subscriptionHandler?.stopService();
+      this.accessoryObjects.forEach(accessory => accessory.stop());
+      await this.eventStream?.stop();
+      this.oauth?.stop();
+    });
     this.log.debug('Finished initializing platform:', this.config.name);
 
     // When this event is fired it means Homebridge has restored all cached accessories from disk.
@@ -59,17 +93,83 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
           this.unregisterDevices(devices, true);
         }
         this.discoverDevices(devices);
-        this.unregisterDevices(devices);
+        if (!this.oauth) {
+          this.unregisterDevices(devices);
+        } else {
+          // OAuth grants can return a subset. Never delete cached HomeKit accessories based on a partial grant.
+          const missing = this.accessories.filter(accessory => !devices.some(device => device['deviceId'] === accessory.UUID));
+          if (missing.length) {
+            this.log.warn(`${missing.length} cached accessories are outside this OAuth grant and were retained. Check selected devices`);
+          }
+          this.startPushedUpdates();
+        }
         // Start subscription service if we have a webhook token
         if (config.WebhookToken && config.WebhookToken !== '') {
           this.subscriptionHandler = new SubscriptionHandler(this, this.accessoryObjects);
-          this.subscriptionHandler.startService();
+          void this.subscriptionHandler.startService().catch(() => this.log.error('Legacy subscription service stopped'));
         }
 
       }).catch(reason => {
         this.log.error(`Could not load devices from Smartthings: ${reason}.  Check your configuration`);
       });
     });
+  }
+
+  private startPushedUpdates(): void {
+    const locationIds = [...new Set(this.accessoryObjects.map(accessory => accessory.locationId).filter(Boolean))];
+    if (this.accessoryObjects.length && !locationIds.length) {
+      this.log.error('No locations were returned for the selected devices. Check the OAuth account grant');
+      return;
+    }
+    this.eventStream = new SmartThingsEventStream(this.smartThingsClient, this.accessoryObjects.map(accessory => accessory.id),
+      this.log, event => this.receiveEvent(event), connected => {
+        if (connected) {
+          this.eventConnectedAt = Date.now();
+          // Coalesce reconnect reconciliations. A periodic pass also catches missed events.
+          if (Date.now() - this.lastReconnectReconcile > 5 * 60 * 1000) {
+            this.lastReconnectReconcile = Date.now();
+            void this.reconcile();
+          }
+        } else {
+          if (this.eventConnectedAt) {
+            this.eventDisconnectedAt = Date.now();
+          }
+          this.eventConnectedAt = 0;
+        }
+      }, locationIds);
+    void this.eventStream.start().catch(() => this.log.error('SmartThings event connection stopped. Check account setup'));
+    this.reconcileTimer = setInterval(() => {
+      void this.reconcile();
+    }, 30 * 60 * 1000);
+  }
+
+  private async reconcile(): Promise<void> {
+    if (this.reconcilePending || this.stopping) {
+      return;
+    }
+    this.reconcilePending = true;
+    try {
+      for (const accessory of this.accessoryObjects) {
+        if (this.stopping) {
+          break;
+        }
+        await accessory.reconcileStatus();
+        await wait(0.5);
+      }
+    } finally {
+      this.reconcilePending = false;
+    }
+  }
+
+  private receiveEvent(event: SmartThingsEvent): void {
+    if (event.eventType === 'DEVICE_EVENT' && event.deviceEvent) {
+      const device = this.accessoryObjects.find(accessory => accessory.id === event.deviceEvent!.deviceId);
+      device?.processEvent({ ...event.deviceEvent, eventTime: event.eventTime });
+    } else if (event.eventType === 'DEVICE_HEALTH_EVENT' && event.deviceHealthEvent) {
+      const health = event.deviceHealthEvent;
+      this.accessoryObjects.find(accessory => accessory.id === health.deviceId)
+        ?.updateHealth(health.state || health.status || '', event.eventTime);
+    }
   }
 
   /**
@@ -226,8 +326,8 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
           this.log.info('Restoring existing accessory from cache:', existingAccessory.displayName);
 
           // if you need to update the accessory.context then you should run `api.updatePlatformAccessories`. eg.:
-          // existingAccessory.context.device = device;
-          // this.api.updatePlatformAccessories([existingAccessory]);
+          existingAccessory.context.device = device;
+          this.api.updatePlatformAccessories([existingAccessory]);
 
           // create the accessory handler for the restored accessory
           // this is imported from `platformAccessory.ts`
