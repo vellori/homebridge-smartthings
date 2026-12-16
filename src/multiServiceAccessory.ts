@@ -12,6 +12,7 @@ import { ContactSensorService } from './services/contactSensorService';
 import { LockService } from './services/lockService';
 import { DoorService } from './services/doorService';
 import { SwitchService } from './services/switchService';
+import { VirtualSwitchSensorService } from './services/virtualSwitchSensorService';
 import { LightService } from './services/lightService';
 import { FanSwitchLevelService } from './services/fanSwitchLevelService';
 import { OccupancySensorService } from './services/occupancySensorService';
@@ -248,6 +249,22 @@ export class MultiServiceAccessory {
     this.components.push(component);
 
 
+    const device = this.accessory.context.device;
+    const sensorIds = this.platform.config.VirtualSwitchSensors;
+    if (componentId === 'main' && device.type === 'VIRTUAL' && device.components.length === 1 &&
+        capabilities.includes('switch') && capabilities.every(c => c === 'switch' || c === 'refresh')) {
+      const asSensor = Array.isArray(sensorIds) && sensorIds.includes(device.deviceId);
+      // Clear the old service on a mapping change without replacing the accessory.
+      const previous = this.accessory.getService(asSensor ? this.platform.Service.Switch : this.platform.Service.OccupancySensor);
+      if (previous) {
+        this.accessory.removeService(previous);
+      }
+      if (asSensor) {
+        this.services.push(new VirtualSwitchSensorService(this.platform, this.accessory, componentId,
+          ['switch'], this, this.name, component));
+        return;
+      }
+    }
     let capabilitiesToCover = [...capabilities];
 
     // Start with comboServices and remove used capabilities to avoid duplicated sensors.

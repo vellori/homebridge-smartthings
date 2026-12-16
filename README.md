@@ -16,6 +16,16 @@ This is a smartthings plugin for Homebridge.  This requires no access to the leg
 require a lot of work to install.  It will discover devices automatically as well as unregister devices that are removed
 from your smarttthings network.  This is currently under development.
 
+## Version 2.1.4
+
+`VirtualSwitchSensors` optionally lists SmartThings device IDs for simple
+virtual switches that represent a binary status. HomeKit displays these as
+read-only occupancy sensors. On means detected. SmartThings retains its
+underlying virtual switch. Use a dedicated signal with no actuator attached.
+This option applies only to a single main component with switch and optional
+refresh. Remove an ID and restart the child bridge to restore a switch.
+Changing service type can affect HomeKit automations for that accessory.
+
 ## Version 2.1.3: OAuth and direct pushed updates
 
 Adds an explicit OAuth mode for the paid SmartThings API Developer plan. Existing PAT configurations remain valid.
