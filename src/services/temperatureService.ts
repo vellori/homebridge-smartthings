@@ -1,10 +1,11 @@
 import { PlatformAccessory } from 'homebridge';
 import { IKHomeBridgeHomebridgePlatform } from '../platform';
 import { MultiServiceAccessory } from '../multiServiceAccessory';
-import { SensorService } from './sensorService';
+import { ClimateSensorService } from './climateSensorService';
 import { ShortEvent } from '../webhook/subscriptionHandler';
 
-export class TemperatureService extends SensorService {
+export class TemperatureService extends ClimateSensorService {
+  protected readonly measurement: [string, string] = ['temperatureMeasurement', 'temperature'];
   private unit = 'F';
 
   constructor(platform: IKHomeBridgeHomebridgePlatform, accessory: PlatformAccessory, componentId: string, capabilities: string[],
@@ -28,6 +29,7 @@ export class TemperatureService extends SensorService {
         return status.temperatureMeasurement.temperature.value;
       }
     });
+    this.enableFaultReporting();
   }
 
   public processEvent(event: ShortEvent): void {

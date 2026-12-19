@@ -54,6 +54,7 @@ export class BaseService {
         this.accessory.addService(serviceType, `${serviceType.name}-${this.componentId}`, `${serviceType.name}-${this.componentId}`);
     }
 
+    this.multiServiceAccessory.trackService(this.service);
     this.service.setCharacteristic(this.platform.Characteristic.Name, this.accessory.context.device.label);
   }
 

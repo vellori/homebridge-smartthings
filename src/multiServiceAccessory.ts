@@ -5,6 +5,7 @@ import { BaseService } from './services/baseService';
 // import { BasePlatformAccessory } from './basePlatformAccessory';
 import { MotionService } from './services/motionService';
 import { BatteryService } from './services/batteryService';
+import { ClimateSensorService } from './services/climateSensorService';
 import { TemperatureService } from './services/temperatureService';
 import { HumidityService } from './services/humidityService';
 import { LightSensorService } from './services/lightSensorService';
@@ -58,6 +59,23 @@ export class MultiServiceAccessory {
    */
 
   private services: BaseService[] = [];
+  private readonly activeServices = new Set<Service>();
+
+  public trackService(service: Service): void {
+    this.activeServices.add(service);
+  }
+
+  public removeUnusedServices(): void {
+    if (!this.activeServices.size) {
+      return;
+    }
+    const obsolete = this.accessory.services.filter(service =>
+      service.UUID !== this.platform.Service.AccessoryInformation.UUID && !this.activeServices.has(service));
+    for (const service of obsolete) {
+      this.accessory.removeService(service);
+    }
+    this.log.info(`Cache refresh removed ${obsolete.length} unused services`);
+  }
 
   // Order of these matters.  Make sure secondary capabilities like 'battery' and 'contactSensor' are at the end.
   private static capabilityMap = {
@@ -329,7 +347,13 @@ export class MultiServiceAccessory {
 
     if (!this.statusQueryInProgress) {
       this.statusQueryInProgress = true;
-      void this.performStatusRefresh();
+      // A read may time out before its shared request finishes. Reconciliation
+      // skips in-flight requests, so publish the completed climate sample here too.
+      void this.performStatusRefresh().then(async () => {
+        if (!this.stopped && this.platform.usesPushedUpdates && this.lastStatusResult) {
+          await this.publishCachedState(true);
+        }
+      }).catch(() => this.log.debug('Could not publish a completed climate read'));
     } else {
       this.log.debug(`Status query already in progress for ${this.name}. Waiting briefly...`);
     }
@@ -437,6 +461,11 @@ export class MultiServiceAccessory {
     }
     this.healthTime = time;
     this.online = state === 'ONLINE';
+    for (const service of this.services) {
+      if (service instanceof ClimateSensorService) {
+        service.setOffline(!this.online, time);
+      }
+    }
     if (this.online) {
       this.failureCount = 0;
     }
@@ -447,10 +476,11 @@ export class MultiServiceAccessory {
     this.pollingTimers.forEach(timer => clearInterval(timer));
   }
 
-  private async publishCachedState(): Promise<void> {
+  private async publishCachedState(climateOnly = false): Promise<void> {
     this.publishingCache++;
     try {
-      await Promise.all(this.services.map(service => service.publishState()));
+      const services = climateOnly ? this.services.filter(s => s instanceof ClimateSensorService) : this.services;
+      await Promise.all(services.map(service => service.publishState()));
     } finally {
       this.publishingCache--;
     }
@@ -609,6 +639,12 @@ export class MultiServiceAccessory {
     const status = component.status[event.capability] as Record<string, unknown> || {};
     const previous = status[event.attribute] as Record<string, unknown> || {};
     status[event.attribute] = { ...previous, value: event.value, ...(event.unit ? { unit: event.unit } : {}) };
+    if (this.platform.usesPushedUpdates && ['temperatureMeasurement', 'relativeHumidityMeasurement'].includes(event.capability)) {
+      const time = new Date(event.eventTime ?? Date.now());
+      if (Number.isFinite(time.getTime())) {
+        (status[event.attribute] as Record<string, unknown>).timestamp = time.toISOString();
+      }
+    }
     component.status[event.capability] = status;
 
     if (this.platform.usesPushedUpdates && event.capability !== 'button') {

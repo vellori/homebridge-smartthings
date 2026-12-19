@@ -1,10 +1,11 @@
 import { PlatformAccessory } from 'homebridge';
 import { IKHomeBridgeHomebridgePlatform } from '../platform';
-import { SensorService } from './sensorService';
+import { ClimateSensorService } from './climateSensorService';
 import { MultiServiceAccessory } from '../multiServiceAccessory';
 import { ShortEvent } from '../webhook/subscriptionHandler';
 
-export class HumidityService extends SensorService {
+export class HumidityService extends ClimateSensorService {
+  protected readonly measurement: [string, string] = ['relativeHumidityMeasurement', 'humidity'];
 
   constructor(platform: IKHomeBridgeHomebridgePlatform, accessory: PlatformAccessory, componentId: string, capabilitites: string[],
     multiServiceAccessory: MultiServiceAccessory,
@@ -19,6 +20,7 @@ export class HumidityService extends SensorService {
       }
       return status.relativeHumidityMeasurement.humidity.value;
     });
+    this.enableFaultReporting();
   }
 
   public processEvent(event: ShortEvent): void {

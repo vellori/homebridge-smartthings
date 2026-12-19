@@ -208,7 +208,7 @@ export function createSmartThingsClient(config: PlatformConfig, log: Logger, oau
       'Authorization': 'Bearer ' + config.AccessToken,
       'Accept': 'application/json',
       'Content-Type': 'application/json;charset=utf-8',
-      'User-Agent': 'homebridge-smerdthings/2.1.3 (Homebridge SmartThings integration)',
+      'User-Agent': 'homebridge-smerdthings/2.2.0 (Homebridge SmartThings integration)',
     },
     timeout: timeoutSeconds * 1000,
     maxRedirects: oauth ? 0 : 5,

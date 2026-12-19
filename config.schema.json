@@ -120,11 +120,19 @@
       },
       "IgnoreDevices": {
         "title": "Devices to Ignore",
+        "description": "After restart, remove every matching SmartThings label from Homebridge, including deleted devices. For duplicate labels use a Device Ignore Rule with just the device ID.",
         "type": "array",
         "items": {
           "title": "Device Name",
           "type": "string"
         }
+      },
+      "RefreshCachedAccessories": {
+        "title": "Refresh cached accessories",
+        "description": "Enter a unique SmartThings label or device ID. Restart the child bridge to remove obsolete services while keeping this accessory. Remove the entry afterwards. Missing or ambiguous matches are skipped.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "title": "Device label or ID", "type": "string", "minLength": 1 }
       },
       "IgnoreDeviceRules": {
         "title": "Device Ignore Rules",

@@ -16,6 +16,33 @@ This is a smartthings plugin for Homebridge.  This requires no access to the leg
 require a lot of work to install.  It will discover devices automatically as well as unregister devices that are removed
 from your smarttthings network.  This is currently under development.
 
+## Version 2.2.0
+
+In OAuth mode, temperature and humidity sensors confirm their readings on
+startup and after a failed read, even when the value is unchanged. This
+corrects the zero HomeKit can show after a slow inventory read. The plugin
+reuses the shared status request. It sets HomeKit's Status Fault flag for
+unavailable sensors and for measurements older than 24 hours. A stale
+measurement is a last known value. Some HomeKit clients still display that
+number without a warning. Check device health in SmartThings.
+
+### Cleaning up cached accessories
+
+In the plugin settings, save your changes and restart the child bridge.
+
+* **Refresh cached accessories** accepts a unique current SmartThings label
+  or a device ID. It removes obsolete services after a device profile changes
+  and keeps the accessory and its matching services in place. Missing and
+  ambiguous selections are skipped. Remove the entry after the refresh.
+* **Devices to Ignore** removes every matching SmartThings label from the
+  bridge, including cached entries for devices already deleted in SmartThings.
+  Keep the exclusion while a device is still in SmartThings. For duplicate
+  names, use **Device Ignore Rules** with just the exact device ID instead.
+  Removing a service or accessory can affect HomeKit scenes and automations.
+* A missing OAuth device alone never triggers removal. Wildcard, integration
+  and location filters only remove devices matched in the live inventory.
+  A live device's current label takes precedence over a cached label.
+
 ## Version 2.1.4
 
 `VirtualSwitchSensors` optionally lists SmartThings device IDs for simple

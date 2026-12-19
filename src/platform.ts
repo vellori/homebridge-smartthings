@@ -24,7 +24,7 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
   public readonly accessories: PlatformAccessory[] = [];
 
   private locationIDsToIgnore: string[] = [];
-  private roomsIDsToIgnore: string[] = [];
+  private excludedIds = new Set<string>();
 
   public readonly smartThingsClient: axios.AxiosInstance;
 
@@ -91,6 +91,8 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
       this.getOnlineDevicesWithRetry().then((devices) => {
         if (this.config.UnregisterAll) {
           this.unregisterDevices(devices, true);
+        } else if (this.oauth) {
+          this.removeExcludedAccessories(devices);
         }
         this.discoverDevices(devices);
         if (!this.oauth) {
@@ -204,6 +206,7 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
   async getOnlineDevices(): Promise<Array<object>> {
     this.log.debug('Discovering devices...');
     const devices: Array<object> = [];
+    const excluded = new Set<string>();
     const visitedPages = new Set<string>();
     let nextPage: string | undefined = 'devices';
 
@@ -216,41 +219,18 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
             this.log.info(`SMARTTHINGS DEVICE DATA: ${JSON.stringify(device)}`);
           }
 
-          // If an apostrophe is included in the name of the device in SmartThings, it comes over as a Right Single
-          // quote which will not match with a single quote in the config.  This replaces it so it will match
-          if (!device.label) {
-            device.label = 'Missing Name';
-          }
-          let deviceName = '';
-          try {
-            // deviceName = device.label.toString().replaceAll(String.fromCharCode(8217), '\'');
-            deviceName = device.label;
-          } catch(error) {
-            this.log.warn(`Error getting device name for ${device.label}: ${error}`);
-            deviceName = device.label;
-          }
-          if (this.config.IgnoreDevices &&
-          //this.config.IgnoreDevices.find(d => d.replaceAll(String.fromCharCode(8217), '\'').toLowerCase() === deviceName.toLowerCase())) {
-            this.config.IgnoreDevices.find(d => d.toLowerCase() === deviceName.toLowerCase())) {
-            this.log.info(`Ignoring ${device.label} because it is in the Ignore Devices list`);
-            return;
-          }
-
-          const matchingIgnoreRule = findMatchingDeviceIgnoreRule(device, this.config.IgnoreDeviceRules);
-          if (matchingIgnoreRule) {
-            this.log.info(`Ignoring ${device.label} because it matches Ignore Device Rule ${JSON.stringify(matchingIgnoreRule)}`);
-            return;
-          }
-
-          if (!this.locationIDsToIgnore.find(locationID => device.locationId === locationID)) {
-            this.log.debug('Pushing ' + device.label);
-            devices.push(device);
+          device.label ||= 'Missing Name';
+          if (this.ignoredName(device.label) || findMatchingDeviceIgnoreRule(device, this.config.IgnoreDeviceRules) ||
+            this.locationIDsToIgnore.includes(device.locationId)) {
+            excluded.add(device.deviceId);
+            this.log.info(`Ignoring ${device.label} by configured exclusion`);
           } else {
-            this.log.info(`Ignoring ${device.label} because it is in a location to ignore (${device.locationId})`);
+            devices.push(device);
           }
         });
         nextPage = res.data._links?.next?.href;
       }
+      this.excludedIds = excluded;
       this.log.debug(`Stored ${devices.length} devices from ${visitedPages.size} page(s).`);
       return devices;
     } catch (error) {
@@ -276,44 +256,69 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
     return [];
   }
 
+  private ignoredName(label: string): boolean {
+    const names = this.config.IgnoreDevices;
+    return typeof label === 'string' && !!label && Array.isArray(names) &&
+      names.some(name => typeof name === 'string' && name.toLowerCase() === label.toLowerCase());
+  }
+
+  // Live metadata wins over the cached name. A partial OAuth inventory is
+  // never a deletion request. For missing devices require an explicit match.
+  private removeExcludedAccessories(devices: object[]): void {
+    const visible = new Set(devices.map(device => device['deviceId']));
+    const rules = this.config.IgnoreDeviceRules;
+    this.unregister(this.accessories.filter(accessory => {
+      if (visible.has(accessory.UUID)) {
+        return false;
+      }
+      if (this.excludedIds.has(accessory.UUID)) {
+        return true;
+      }
+      const cached = accessory.context.device;
+      if (cached?.deviceId !== accessory.UUID) {
+        return false;
+      }
+      return this.ignoredName(cached.label) || (Array.isArray(rules) && rules.some(rule =>
+        rule && Object.keys(rule).length === 1 && rule.deviceId === accessory.UUID));
+    }));
+  }
+
   unregisterDevices(devices, all = false) {
-    const accessoriesToRemove: PlatformAccessory[] = [];
+    const visible = new Set(devices.map(device => device.deviceId));
+    this.unregister(this.accessories.filter(accessory => all || !visible.has(accessory.UUID)));
+  }
 
-    //
-    // Loop through each accessory.  If they are not present in the list
-    // of current devices, then unregister them.
-    //
-    this.accessories.forEach(accessory => {
-      if (all) {
-        this.log.info('Unregistering all devices');
-        this.log.info('Will unregister ' + accessory.context.device.label);
-        accessoriesToRemove.push(accessory);
+  private unregister(removed: PlatformAccessory[]): void {
+    if (removed.length) {
+      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, removed);
+      for (const accessory of removed) {
+        this.accessories.splice(this.accessories.indexOf(accessory), 1);
       }
-      if (!devices.find(device => {
-        return device.deviceId === accessory.UUID;
-      })) {
-        this.log.info('Will unregister ' + accessory.context.device.label);
-        accessoriesToRemove.push(accessory);
-      }
-    });
-
-    if (accessoriesToRemove.length > 0) {
-      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, accessoriesToRemove);
+      this.log.info(`Removed ${removed.length} cached accessories from Homebridge`);
     }
   }
 
-  /**
-   * This is an example method showing how to register discovered accessories.
-   * Accessories must only be registered once, previously created accessories
-   * must not be registered again to prevent "duplicate UUID" errors.
-   */
+  private refreshTargets(devices): Set<string> {
+    const ids = new Set<string>();
+    const targets = this.config.RefreshCachedAccessories;
+    if (Array.isArray(targets)) {
+      for (const target of targets) {
+        if (typeof target !== 'string' || !target.trim()) {
+          continue;
+        }
+        const matches = devices.filter(device => device.deviceId === target || device.label?.toLowerCase() === target.toLowerCase());
+        if (matches.length === 1) {
+          ids.add(matches[0].deviceId);
+        } else {
+          this.log.warn('Cache refresh skipped a missing or ambiguous selection. Use an exact SmartThings device ID');
+        }
+      }
+    }
+    return ids;
+  }
+
   discoverDevices(devices) {
-
-    //
-    //  for now, unregister all accessories first
-    // REMOVE ME
-    // this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, this.accessories);
-
+    const refresh = this.refreshTargets(devices);
     devices.forEach((device) => {
 
       this.log.debug('DEVICE DATA: ' + JSON.stringify(device));
@@ -325,18 +330,13 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
           // the accessory already exists
           this.log.info('Restoring existing accessory from cache:', existingAccessory.displayName);
 
-          // if you need to update the accessory.context then you should run `api.updatePlatformAccessories`. eg.:
           existingAccessory.context.device = device;
+          const handler = this.createAccessoryObject(device, existingAccessory);
+          this.accessoryObjects.push(handler);
+          if (refresh.has(device.deviceId)) {
+            handler.removeUnusedServices();
+          }
           this.api.updatePlatformAccessories([existingAccessory]);
-
-          // create the accessory handler for the restored accessory
-          // this is imported from `platformAccessory.ts`
-          this.accessoryObjects.push(this.createAccessoryObject(device, existingAccessory));
-
-          // it is possible to remove platform accessories at any time using `api.unregisterPlatformAccessories`, eg.:
-          // remove platform accessories when no longer present
-          // this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [existingAccessory]);
-          // this.log.info('Removing existing accessory from cache:', existingAccessory.displayName);
         } else {
           // the accessory does not yet exist, so we need to create it
           this.log.info('Registering new accessory: ' + device.label);
